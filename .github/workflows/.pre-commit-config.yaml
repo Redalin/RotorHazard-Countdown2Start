@@ -1,0 +1,5 @@
+repos:
+  - repo: https://github.com/RotorHazard/rhfest-action
+    rev: v4.0.0.0
+    hooks:
+      - id: rhfest
