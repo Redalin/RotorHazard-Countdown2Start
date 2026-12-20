@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import threading
 import time
-from typing import Any, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 try:
     import gevent
@@ -56,7 +61,20 @@ TTS_LEAD_SEC = 0.6
 PRE_STAGE_LEAD_SEC = 0.5
 
 
-def parse_bool_option(value: Any, default: bool = False) -> bool:
+@dataclass(frozen=True)
+class CountdownConfig:
+    """Immutable snapshot of settings for a single countdown run."""
+
+    duration: int
+    interval: int
+    final_countdown: int
+    skip_staging_delay: bool
+    countdown_start_announcement: str = ""
+    start_announcement: str = ""
+    heat_and_pilots_callout: str = ""
+
+
+def parse_bool_option(value: Any, *, default: bool = False) -> bool:
     """Parse a RotorHazard database option value into a boolean."""
     if value is None or value is False:
         return False if value is False else default
@@ -81,13 +99,9 @@ def should_announce(
     """Return True if the given remaining second should be spoken aloud."""
     if remaining_sec <= 0:
         return False
-    if remaining_sec == total_duration_sec:
+    if remaining_sec == total_duration_sec or remaining_sec <= final_countdown_sec:
         return True
-    if remaining_sec <= final_countdown_sec:
-        return True
-    if interval_sec > 0 and remaining_sec % interval_sec == 0:
-        return True
-    return False
+    return interval_sec > 0 and remaining_sec % interval_sec == 0
 
 
 def format_callout_text(remaining_sec: int, final_countdown_sec: int) -> str:
@@ -178,6 +192,7 @@ class Countdown2StartController:
         sleep_fn: Callable[[float], None] | None = None,
         spawn_fn: Callable[..., Any] | None = None,
     ) -> None:
+        """Initialize controller with an RHAPI instance and optional clock hooks."""
         self._rhapi = rhapi
         self._monotonic = monotonic_fn
         self._wall_time = wall_time_fn
@@ -201,14 +216,13 @@ class Countdown2StartController:
     def _default_spawn(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if gevent is not None:
             return gevent.spawn(fn, *args, **kwargs)
-        import threading
-
         thread = threading.Thread(target=fn, args=args, kwargs=kwargs, daemon=True)
         thread.start()
         return thread
 
     @property
     def is_running(self) -> bool:
+        """Return True while a countdown is actively running."""
         return self._running
 
     def setup_ui(self) -> None:
@@ -259,7 +273,7 @@ class Countdown2StartController:
                 value=DEFAULT_SKIP_STAGING_DELAY,
                 desc=(
                     "Start the race immediately when the countdown reaches zero "
-                    "(skips RotorHazard's built-in staging tones and random delay). "
+                    "(skips RotorHazard's built-in staging tones and random delay)."
                 ),
             ),
             panel=PANEL_ID,
@@ -273,8 +287,8 @@ class Countdown2StartController:
                 value=DEFAULT_COUNTDOWN_START_ANNOUNCEMENT,
                 desc=(
                     "Optional custom phrase spoken before the countdown clock begins "
-                    "(use {time} to include the starting time, e.g. 'Race starts in {time}'). "
-                    "The countdown waits for this announcement to finish."
+                    "(use {time} to include the starting time, e.g. 'Race starts in "
+                    "{time}'). The countdown waits for this announcement to finish."
                 ),
             ),
             panel=PANEL_ID,
@@ -339,7 +353,8 @@ class Countdown2StartController:
         """Serve and attach the Run-page split-button dropdown script and stylesheet."""
         if Blueprint is None or not hasattr(self._rhapi.ui, "blueprint_add"):
             logger.warning(
-                "Countdown2Start: unable to register Run-page dropdown assets (Blueprint API unavailable)."
+                "Countdown2Start: unable to register Run-page dropdown assets "
+                "(Blueprint API unavailable)."
             )
             return
 
@@ -360,25 +375,26 @@ class Countdown2StartController:
             self._rhapi.ui.blueprint_add(bp)
             self._rhapi.ui.register_stylesheet("run", css_url)
             self._rhapi.ui.register_script("run", script_url)
-        else:
-            # RotorHazard <= 4.4 does not expose register_script/register_stylesheet;
-            # inject the script and stylesheet tags into /run HTML responses instead.
-            @bp.after_app_request
-            def _inject_countdown2start_assets(response: Any) -> Any:
-                if (
-                    request is not None
-                    and request.path in ("/run", "/run/")
-                    and response.status_code == 200
-                    and not response.direct_passthrough
-                    and "text/html" in (response.content_type or "")
-                ):
-                    body = response.get_data(as_text=True)
-                    updated = inject_assets_into_html(body, css_url, script_url)
-                    if updated != body:
-                        response.set_data(updated)
-                return response
+            return
 
-            self._rhapi.ui.blueprint_add(bp)
+        # RotorHazard <= 4.4 does not expose register_script/register_stylesheet;
+        # inject the script and stylesheet tags into /run HTML responses instead.
+        @bp.after_app_request
+        def _inject_countdown2start_assets(response: Any) -> Any:
+            if (
+                request is not None
+                and request.path in ("/run", "/run/")
+                and response.status_code == 200
+                and not response.direct_passthrough
+                and "text/html" in (response.content_type or "")
+            ):
+                body = response.get_data(as_text=True)
+                updated = inject_assets_into_html(body, css_url, script_url)
+                if updated != body:
+                    response.set_data(updated)
+            return response
+
+        self._rhapi.ui.blueprint_add(bp)
 
     def register_events(self) -> None:
         """Bind RotorHazard lifecycle events and Socket.IO actions."""
@@ -389,7 +405,9 @@ class Countdown2StartController:
 
         if hasattr(self._rhapi.ui, "socket_listen"):
             self._rhapi.ui.socket_listen("countdown2start_begin", self.start_countdown)
-            self._rhapi.ui.socket_listen("countdown2start_cancel", self.cancel_countdown)
+            self._rhapi.ui.socket_listen(
+                "countdown2start_cancel", self.cancel_countdown
+            )
 
     def _set_status(
         self,
@@ -402,8 +420,10 @@ class Countdown2StartController:
         if self._has_status_field:
             try:
                 self._rhapi.ui.update_field(PANEL_ID, FIELD_STATUS, text)
-            except Exception:  # pragma: no cover - defensive against older RHUI versions
-                logger.debug("Unable to update Countdown2Start status field", exc_info=True)
+            except Exception:  # pragma: no cover - defensive for older RHUI
+                logger.debug(
+                    "Unable to update Countdown2Start status field", exc_info=True
+                )
         if hasattr(self._rhapi.ui, "socket_broadcast"):
             try:
                 self._rhapi.ui.socket_broadcast(
@@ -416,7 +436,7 @@ class Countdown2StartController:
                         "restore_clock": restore_clock,
                     },
                 )
-            except Exception:  # pragma: no cover - defensive against older RHUI versions
+            except Exception:  # pragma: no cover - defensive for older RHUI
                 logger.debug("Unable to broadcast Countdown2Start state", exc_info=True)
 
     def _get_int_option(self, name: str, default: int, minimum: int = 0) -> int:
@@ -428,7 +448,9 @@ class Countdown2StartController:
         return max(minimum, value)
 
     def _get_skip_staging_delay(self) -> bool:
-        raw = self._rhapi.db.option(OPT_SKIP_STAGING_DELAY, default=DEFAULT_SKIP_STAGING_DELAY)
+        raw = self._rhapi.db.option(
+            OPT_SKIP_STAGING_DELAY, default=DEFAULT_SKIP_STAGING_DELAY
+        )
         return parse_bool_option(raw, default=DEFAULT_SKIP_STAGING_DELAY)
 
     def _get_str_option(self, name: str, default: str = "") -> str:
@@ -451,75 +473,80 @@ class Countdown2StartController:
         )
         return parse_bool_option(raw, default=DEFAULT_ANNOUNCE_HEAT_AND_PILOTS)
 
+    def _resolve_race_name(self, heat_id: Any) -> str:
+        heat = self._rhapi.db.heat_by_id(heat_id) if heat_id else None
+        if heat is None:
+            return ""
+        heat_label = (
+            getattr(heat, "display_name", None)
+            or getattr(heat, "name", None)
+            or f"Heat {heat.id}"
+        )
+        class_id = getattr(heat, "class_id", None)
+        if not class_id or not hasattr(self._rhapi.db, "raceclass_by_id"):
+            return heat_label
+        raceclass = self._rhapi.db.raceclass_by_id(class_id)
+        if raceclass is None:
+            return heat_label
+        class_label = (
+            getattr(raceclass, "display_name", None)
+            or getattr(raceclass, "name", None)
+            or ""
+        )
+        if class_label and class_label != heat_label:
+            return f"{class_label}, {heat_label}"
+        return heat_label
+
+    def _resolve_pilot_ids(self, heat_id: Any) -> list[int]:
+        if heat_id and hasattr(self._rhapi.db, "slots_by_heat"):
+            slots = self._rhapi.db.slots_by_heat(heat_id) or []
+            sorted_slots = sorted(
+                slots,
+                key=lambda s: (
+                    getattr(s, "node_index", 0)
+                    if getattr(s, "node_index", None) is not None
+                    else 0
+                ),
+            )
+            return [
+                pid for slot in sorted_slots if (pid := getattr(slot, "pilot_id", None))
+            ]
+
+        node_pilots = getattr(self._rhapi.race, "pilots", None) or {}
+        if isinstance(node_pilots, dict):
+            return [pid for idx in sorted(node_pilots) if (pid := node_pilots[idx])]
+        return []
+
+    def _resolve_pilot_names(self, heat_id: Any) -> list[str]:
+        pilot_names: list[str] = []
+        seen_names: set[str] = set()
+        for pid in self._resolve_pilot_ids(heat_id):
+            pilot = self._rhapi.db.pilot_by_id(pid)
+            if pilot is None:
+                continue
+            spoken_name = (
+                getattr(pilot, "phonetic", None)
+                or getattr(pilot, "callsign", None)
+                or getattr(pilot, "name", None)
+                or ""
+            ).strip()
+            if spoken_name and spoken_name not in seen_names:
+                seen_names.add(spoken_name)
+                pilot_names.append(spoken_name)
+        return pilot_names
+
     def _get_heat_and_pilots_callout(self) -> str:
         """Look up the active heat/class name and assigned pilot names from RHAPI."""
-        race_name = ""
-        pilot_names: list[str] = []
-
         try:
             heat_id = getattr(self._rhapi.race, "heat", None)
-            heat = self._rhapi.db.heat_by_id(heat_id) if heat_id else None
-            if heat is not None:
-                heat_label = (
-                    getattr(heat, "display_name", None)
-                    or getattr(heat, "name", None)
-                    or f"Heat {heat.id}"
-                )
-                class_label = ""
-                class_id = getattr(heat, "class_id", None)
-                if class_id and hasattr(self._rhapi.db, "raceclass_by_id"):
-                    raceclass = self._rhapi.db.raceclass_by_id(class_id)
-                    if raceclass is not None:
-                        class_label = (
-                            getattr(raceclass, "display_name", None)
-                            or getattr(raceclass, "name", None)
-                            or ""
-                        )
-                if class_label and class_label != heat_label:
-                    race_name = f"{class_label}, {heat_label}"
-                else:
-                    race_name = heat_label
-
-            pilot_ids: list[int] = []
-            if heat_id and hasattr(self._rhapi.db, "slots_by_heat"):
-                slots = self._rhapi.db.slots_by_heat(heat_id) or []
-                sorted_slots = sorted(
-                    slots,
-                    key=lambda s: (
-                        getattr(s, "node_index", 0)
-                        if getattr(s, "node_index", None) is not None
-                        else 0
-                    ),
-                )
-                for slot in sorted_slots:
-                    pid = getattr(slot, "pilot_id", None)
-                    if pid:
-                        pilot_ids.append(pid)
-            else:
-                node_pilots = getattr(self._rhapi.race, "pilots", None) or {}
-                if isinstance(node_pilots, dict):
-                    for idx in sorted(node_pilots):
-                        pid = node_pilots[idx]
-                        if pid:
-                            pilot_ids.append(pid)
-
-            seen_names: set[str] = set()
-            for pid in pilot_ids:
-                pilot = self._rhapi.db.pilot_by_id(pid)
-                if pilot is None:
-                    continue
-                spoken_name = (
-                    getattr(pilot, "phonetic", None)
-                    or getattr(pilot, "callsign", None)
-                    or getattr(pilot, "name", None)
-                    or ""
-                ).strip()
-                if spoken_name and spoken_name not in seen_names:
-                    seen_names.add(spoken_name)
-                    pilot_names.append(spoken_name)
+            race_name = self._resolve_race_name(heat_id)
+            pilot_names = self._resolve_pilot_names(heat_id)
         except Exception:
-            logger.debug("Unable to resolve race name and pilot names for callout", exc_info=True)
-
+            logger.debug(
+                "Unable to resolve race name and pilot names for callout",
+                exc_info=True,
+            )
+            return ""
         return format_heat_and_pilots_callout(race_name, pilot_names)
 
     def _is_race_ready(self) -> bool:
@@ -528,10 +555,34 @@ class Countdown2StartController:
             return status == RaceStatus.READY
         return status == 0
 
+    def _build_config(self) -> CountdownConfig:
+        heat_and_pilots = (
+            self._get_heat_and_pilots_callout()
+            if self._get_announce_heat_and_pilots()
+            else ""
+        )
+        return CountdownConfig(
+            duration=self._get_int_option(
+                OPT_DURATION, DEFAULT_DURATION_SEC, minimum=1
+            ),
+            interval=self._get_int_option(
+                OPT_INTERVAL, DEFAULT_INTERVAL_SEC, minimum=1
+            ),
+            final_countdown=self._get_int_option(
+                OPT_FINAL_COUNTDOWN, DEFAULT_FINAL_COUNTDOWN_SEC, minimum=0
+            ),
+            skip_staging_delay=self._get_skip_staging_delay(),
+            countdown_start_announcement=self._get_countdown_start_announcement(),
+            start_announcement=self._get_start_announcement(),
+            heat_and_pilots_callout=heat_and_pilots,
+        )
+
     def start_countdown(self, _args: Any = None) -> bool:
         """Begin a new timed countdown if the race timer is READY."""
         if self._running:
-            self._rhapi.ui.message_notify("Countdown2Start countdown is already running.")
+            self._rhapi.ui.message_notify(
+                "Countdown2Start countdown is already running."
+            )
             return False
 
         if not self._is_race_ready():
@@ -540,52 +591,33 @@ class Countdown2StartController:
             )
             return False
 
-        duration = self._get_int_option(OPT_DURATION, DEFAULT_DURATION_SEC, minimum=1)
-        interval = self._get_int_option(OPT_INTERVAL, DEFAULT_INTERVAL_SEC, minimum=1)
-        final_countdown = self._get_int_option(
-            OPT_FINAL_COUNTDOWN, DEFAULT_FINAL_COUNTDOWN_SEC, minimum=0
-        )
-        skip_staging_delay = self._get_skip_staging_delay()
-        countdown_start_announcement = self._get_countdown_start_announcement()
-        start_announcement = self._get_start_announcement()
-        heat_and_pilots_callout = (
-            self._get_heat_and_pilots_callout()
-            if self._get_announce_heat_and_pilots()
-            else ""
-        )
-
+        config = self._build_config()
         self._active_token += 1
         token = self._active_token
         self._running = True
 
         logger.info(
-            "Starting Countdown2Start countdown: duration=%ss, interval=%ss, final=%ss, skip_staging=%s",
-            duration,
-            interval,
-            final_countdown,
-            skip_staging_delay,
+            "Starting Countdown2Start countdown: duration=%ss, interval=%ss, "
+            "final=%ss, skip_staging=%s",
+            config.duration,
+            config.interval,
+            config.final_countdown,
+            config.skip_staging_delay,
         )
         self._rhapi.ui.message_notify(
-            f"Countdown2Start: {format_status_clock(duration)} countdown started."
+            f"Countdown2Start: {format_status_clock(config.duration)} "
+            "countdown started."
         )
-        self._active_greenlet = self._spawn(
-            self._run_countdown,
-            token,
-            duration,
-            interval,
-            final_countdown,
-            skip_staging_delay,
-            countdown_start_announcement,
-            start_announcement,
-            heat_and_pilots_callout,
-        )
+        self._active_greenlet = self._spawn(self._run_countdown, token, config)
         return True
 
     def cancel_countdown(self, _args: Any = None, *, silent: bool = False) -> bool:
         """Cancel an active timed countdown."""
         if not self._running:
             if not silent:
-                self._rhapi.ui.message_notify("No Countdown2Start countdown is currently running.")
+                self._rhapi.ui.message_notify(
+                    "No Countdown2Start countdown is currently running."
+                )
             return False
 
         self._active_token += 1
@@ -593,9 +625,13 @@ class Countdown2StartController:
         greenlet = self._active_greenlet
         self._active_greenlet = None
 
-        if greenlet is not None and gevent is not None and hasattr(greenlet, "kill"):
-            if gevent.getcurrent() is not greenlet:
-                greenlet.kill(block=False)
+        if (
+            greenlet is not None
+            and gevent is not None
+            and hasattr(greenlet, "kill")
+            and gevent.getcurrent() is not greenlet
+        ):
+            greenlet.kill(block=False)
 
         self._set_status("Idle", restore_clock=True)
         logger.info("Countdown2Start countdown cancelled.")
@@ -604,138 +640,166 @@ class Countdown2StartController:
             self._rhapi.ui.message_speak("Countdown cancelled")
         return True
 
-    def _run_countdown(
+    @staticmethod
+    def _build_countdown_events(
+        start_mono: float,
+        config: CountdownConfig,
+        *,
+        intro_includes_time: bool,
+    ) -> list[tuple[float, int, str, Any]]:
+        target_mono = start_mono + config.duration
+        events: list[tuple[float, int, str, Any]] = []
+
+        for remaining in range(config.duration, 0, -1):
+            tick_time = target_mono - remaining
+            events.append((tick_time, 1, "clock", remaining))
+
+            if remaining == config.duration and intro_includes_time:
+                continue
+            if should_announce(
+                remaining, config.duration, config.interval, config.final_countdown
+            ):
+                speak_time = max(start_mono, tick_time - TTS_LEAD_SEC)
+                callout = format_callout_text(remaining, config.final_countdown)
+                events.append((speak_time, 2, "speak", callout))
+
+        stage_time = (
+            max(start_mono, target_mono - PRE_STAGE_LEAD_SEC)
+            if config.skip_staging_delay
+            else target_mono
+        )
+        stage_kind = "stage_immediate" if config.skip_staging_delay else "stage_normal"
+        events.append((stage_time, 3, stage_kind, None))
+        if config.start_announcement:
+            events.append((stage_time, 4, "speak_start", config.start_announcement))
+
+        events.sort(key=lambda item: (item[0], item[1]))
+        return events
+
+    def _run_intro(self, token: int, config: CountdownConfig) -> tuple[bool, bool]:
+        """Speak the optional opening announcement and wait for it to finish.
+
+        Returns ``(should_continue, intro_includes_time)``.
+        """
+        custom_intro, intro_includes_time = format_countdown_start_announcement(
+            config.countdown_start_announcement,
+            config.duration,
+            config.final_countdown,
+        )
+        intro_parts = [
+            part for part in (config.heat_and_pilots_callout, custom_intro) if part
+        ]
+        intro_text = " ".join(intro_parts)
+        if not intro_text:
+            return True, intro_includes_time
+
+        if not self._is_token_active(token) or not self._is_race_ready():
+            self._finish_state(token, "Idle", restore_clock=True)
+            return False, intro_includes_time
+
+        self._set_status(
+            "Announcing...",
+            remaining=config.duration,
+            clock=f"-{format_status_clock(config.duration)}",
+        )
+        self._rhapi.ui.message_speak(intro_text)
+        intro_wait = estimate_speech_duration_sec(intro_text)
+        if intro_wait > 0:
+            self._sleep(intro_wait)
+        return self._is_token_active(token), intro_includes_time
+
+    def _handle_stage_event(
+        self, token: int, target_mono: float, *, immediate: bool
+    ) -> bool:
+        if not self._is_race_ready():
+            logger.info("Skipping race start because race is no longer Ready.")
+            self._finish_state(token, "Idle", restore_clock=True)
+            return False
+
+        if immediate:
+            seconds_to_zero = max(0.05, target_mono - self._monotonic())
+            target_epoch_ms = int((self._wall_time() + seconds_to_zero) * 1000)
+            stage_result = self._trigger_race_stage(
+                {"start_time_epoch_ms": target_epoch_ms}
+            )
+        else:
+            stage_result = self._trigger_race_stage(None)
+
+        if stage_result is False:
+            self._finish_state(token, "Idle", restore_clock=True)
+            return False
+        return True
+
+    def _execute_event(
         self,
         token: int,
-        duration: int,
-        interval: int,
-        final_countdown: int,
-        skip_staging_delay: bool,
-        countdown_start_announcement: str = "",
-        start_announcement: str = "",
-        heat_and_pilots_callout: str = "",
-    ) -> None:
-        try:
-            custom_intro, intro_includes_time = format_countdown_start_announcement(
-                countdown_start_announcement, duration, final_countdown
-            )
-            intro_parts = [part for part in (heat_and_pilots_callout, custom_intro) if part]
-            intro_text = " ".join(intro_parts)
-
-            if intro_text:
-                if not self._is_token_active(token) or not self._is_race_ready():
-                    self._finish_state(token, "Idle", restore_clock=True)
-                    return
-                self._set_status(
-                    "Announcing...",
-                    remaining=duration,
-                    clock=f"-{format_status_clock(duration)}",
+        target_mono: float,
+        event: tuple[str, Any],
+        *,
+        staged: bool,
+    ) -> tuple[bool, bool]:
+        """Run one scheduled timeline event. Returns ``(keep_going, staged)``."""
+        kind, payload = event
+        if kind in ("clock", "speak"):
+            if not staged and not self._is_race_ready():
+                logger.info(
+                    "Stopping Countdown2Start countdown because race is no longer "
+                    "Ready."
                 )
-                self._rhapi.ui.message_speak(intro_text)
-                intro_wait = estimate_speech_duration_sec(intro_text)
-                if intro_wait > 0:
-                    self._sleep(intro_wait)
+                self._finish_state(token, "Idle", restore_clock=True)
+                return False, staged
+            if kind == "clock":
+                clock_text = format_status_clock(payload)
+                self._set_status(
+                    f"Counting down: {clock_text}",
+                    remaining=payload,
+                    clock=f"-{clock_text}",
+                )
+            else:
+                self._rhapi.ui.message_speak(payload)
+            return True, staged
 
-            if not self._is_token_active(token):
+        if kind in ("stage_immediate", "stage_normal"):
+            ok = self._handle_stage_event(
+                token, target_mono, immediate=(kind == "stage_immediate")
+            )
+            return ok, ok
+
+        if kind == "speak_start" and staged:
+            self._rhapi.ui.message_speak(payload)
+        return True, staged
+
+    def _run_countdown(self, token: int, config: CountdownConfig) -> None:
+        try:
+            keep_going, intro_includes_time = self._run_intro(token, config)
+            if not keep_going:
                 return
 
             start_mono = self._monotonic()
-            target_mono = start_mono + duration
-
-            # Build a sorted timeline so TTS callouts fire slightly ahead of each second
-            # boundary (compensating for browser TTS latency) and immediate race staging
-            # runs slightly before zero so the race timer starts right on 0:00.
-            events: list[tuple[float, int, str, Any]] = []
-            for remaining in range(duration, 0, -1):
-                tick_time = target_mono - remaining
-                events.append((tick_time, 1, "clock", remaining))
-
-                if remaining == duration and intro_includes_time:
-                    continue
-                if should_announce(remaining, duration, interval, final_countdown):
-                    speak_time = max(start_mono, tick_time - TTS_LEAD_SEC)
-                    events.append(
-                        (speak_time, 2, "speak", format_callout_text(remaining, final_countdown))
-                    )
-
-            if skip_staging_delay:
-                stage_time = max(start_mono, target_mono - PRE_STAGE_LEAD_SEC)
-                events.append((stage_time, 3, "stage_immediate", None))
-                if start_announcement:
-                    events.append((stage_time, 4, "speak_start", start_announcement))
-            else:
-                events.append((target_mono, 3, "stage_normal", None))
-                if start_announcement:
-                    events.append((target_mono, 4, "speak_start", start_announcement))
-
-            events.sort(key=lambda item: (item[0], item[1]))
+            target_mono = start_mono + config.duration
+            events = self._build_countdown_events(
+                start_mono, config, intro_includes_time=intro_includes_time
+            )
 
             staged = False
             for event_time, _priority, kind, payload in events:
                 sleep_duration = event_time - self._monotonic()
                 if sleep_duration > 0:
                     self._sleep(sleep_duration)
-
                 if not self._is_token_active(token):
                     return
-
-                if kind == "clock":
-                    if not staged and not self._is_race_ready():
-                        logger.info(
-                            "Stopping Countdown2Start countdown because race is no longer Ready."
-                        )
-                        self._finish_state(token, "Idle", restore_clock=True)
-                        return
-                    clock_text = format_status_clock(payload)
-                    self._set_status(
-                        f"Counting down: {clock_text}",
-                        remaining=payload,
-                        clock=f"-{clock_text}",
-                    )
-                elif kind == "speak":
-                    if not staged and not self._is_race_ready():
-                        logger.info(
-                            "Stopping Countdown2Start countdown because race is no longer Ready."
-                        )
-                        self._finish_state(token, "Idle", restore_clock=True)
-                        return
-                    self._rhapi.ui.message_speak(payload)
-                elif kind == "stage_immediate":
-                    if not self._is_race_ready():
-                        logger.info("Skipping race start because race is no longer Ready.")
-                        self._finish_state(token, "Idle", restore_clock=True)
-                        return
-                    seconds_to_zero = max(0.05, target_mono - self._monotonic())
-                    target_epoch_ms = int((self._wall_time() + seconds_to_zero) * 1000)
-                    stage_result = self._trigger_race_stage(
-                        {"start_time_epoch_ms": target_epoch_ms}
-                    )
-                    if stage_result is False:
-                        self._finish_state(token, "Idle", restore_clock=True)
-                        return
-                    staged = True
-                elif kind == "stage_normal":
-                    if not self._is_race_ready():
-                        logger.info("Skipping race start because race is no longer Ready.")
-                        self._finish_state(token, "Idle", restore_clock=True)
-                        return
-                    stage_result = self._trigger_race_stage(None)
-                    if stage_result is False:
-                        self._finish_state(token, "Idle", restore_clock=True)
-                        return
-                    staged = True
-                elif kind == "speak_start":
-                    if staged:
-                        self._rhapi.ui.message_speak(payload)
+                keep_going, staged = self._execute_event(
+                    token, target_mono, (kind, payload), staged=staged
+                )
+                if not keep_going:
+                    return
 
             remaining_to_zero = target_mono - self._monotonic()
             if remaining_to_zero > 0:
                 self._sleep(remaining_to_zero)
 
-            if not self._is_token_active(token):
-                return
-
-            self._finish_state(token, "Starting race...")
+            if self._is_token_active(token):
+                self._finish_state(token, "Starting race...")
         except Exception:
             logger.exception("Error during Countdown2Start countdown")
             self._finish_state(token, "Idle", restore_clock=True)
