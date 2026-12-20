@@ -1,0 +1,168 @@
+.countdown2start-split {
+  display: inline-flex;
+  align-items: stretch;
+  vertical-align: middle;
+}
+
+.countdown2start-split > #start_race {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  margin-right: 0;
+}
+
+.countdown2start-split > .countdown2start-toggle {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  margin-left: -0.125em;
+  padding-inline: 0.55em;
+  min-width: auto;
+}
+
+.countdown2start-split > .countdown2start-toggle[aria-expanded="true"] {
+  filter: brightness(0.9);
+}
+
+.countdown2start-menu {
+  box-sizing: border-box;
+  width: max-content;
+  height: fit-content;
+  min-inline-size: 11.5rem;
+  max-inline-size: calc(100vw - 1rem);
+  padding: 0.25rem;
+  border: solid 0.125em hsl(213.8, 53.8%, 46.7%);
+  border-color: hsl(var(--hue_0), var(--sat_0), var(--lum_0_high));
+  border-radius: 0.25rem;
+  background: hsl(212.7, 67.8%, 29.2%);
+  background: hsl(var(--hue_0), var(--sat_0), var(--lum_0_low));
+  color: #fff;
+  color: var(--contrast_0_low);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.countdown2start-menu::backdrop {
+  background: transparent;
+}
+
+@supports not selector(:popover-open) {
+  .countdown2start-menu:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+.countdown2start-menu:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+@supports (position-area: block-end) {
+  .countdown2start-menu {
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    justify-self: start;
+    align-self: start;
+    inset: auto;
+    margin: 0.25rem 0 0 0;
+  }
+}
+
+@supports not (position-area: block-end) {
+  .countdown2start-menu {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    z-index: 500;
+  }
+}
+
+.countdown2start-menu [focusgroup~="menu"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  --menu-icon-size: 1.15rem;
+}
+
+.countdown2start-menu [focusgroup~="menu"] > [role="group"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.countdown2start-menu [focusgroup~="menu"] button {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  min-height: 2em;
+  margin: 0;
+  padding: 0.4rem 0.65rem;
+  border: 0;
+  border-radius: 0.2rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.countdown2start-menu [focusgroup~="menu"] button::before {
+  content: "";
+  flex: none;
+  inline-size: var(--menu-icon-size);
+  text-align: center;
+}
+
+.countdown2start-menu [focusgroup~="menu"] button[aria-checked="true"]::before {
+  content: "✓" / "";
+}
+
+.countdown2start-menu [focusgroup~="menu"] button:hover:not(:disabled),
+.countdown2start-menu [focusgroup~="menu"] button:focus-visible:not(:disabled) {
+  background: hsl(213.8, 53.8%, 46.7%);
+  background: hsl(var(--hue_0), var(--sat_0), var(--lum_0_high));
+  color: #fff;
+  color: var(--contrast_0_high);
+}
+
+.countdown2start-menu [focusgroup~="menu"] button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: transparent;
+  color: inherit;
+  border: 0;
+}
+
+.countdown2start-menu [focusgroup~="menu"] hr {
+  margin: 0.25rem 0;
+  border: 0;
+  border-top: 1px solid currentColor;
+  opacity: 0.25;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .countdown2start-menu {
+    opacity: 0;
+    transition: opacity, translate, display, overlay;
+    transition-duration: 0.15s;
+    transition-behavior: allow-discrete;
+  }
+
+  @supports selector(:popover-open) {
+    .countdown2start-menu {
+      translate: 0 -0.25rem;
+    }
+  }
+
+  .countdown2start-menu:is(:popover-open, .\:popover-open) {
+    opacity: 1;
+    transition-duration: 0.1s;
+    @starting-style {
+      opacity: 0;
+      translate: 0 -0.25rem;
+    }
+  }
+
+  @supports selector(:popover-open) {
+    .countdown2start-menu:popover-open {
+      translate: 0 0;
+    }
+  }
+}

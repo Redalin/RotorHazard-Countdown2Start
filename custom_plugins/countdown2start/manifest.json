@@ -1,0 +1,11 @@
+{
+  "domain": "countdown2start",
+  "name": "Countdown2Start",
+  "author": "Chris 'Redalin' Riddell",
+  "author_uri": "https://github.com/redalin/",
+  "description": "Adds a configurable countdown start clock that announces remaining time at regular intervals and counts down the final seconds before starting the race. Useful for Wing racing or events with a fixed start time.",
+  "license": "MIT",
+  "required_rhapi_version": "1.1",
+  "version": "0.1.2",
+  "dependencies": []
+}
