@@ -39,3 +39,7 @@ The race organiser sets a start clock duration (for example, 60 seconds), starts
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## License
+
+Distributed under the **MIT** License. See [`LICENSE`](LICENSE) for more information.
