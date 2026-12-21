@@ -37,14 +37,3 @@ lint.ignore = [
   "G004",    # Allow f-string in logging
 ]
 
-[tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = [
-  "PT009",   # Unittest-style assertions are used with stdlib unittest
-  "SLF001",  # Unit tests inspect internal controller state/hooks
-]
-
-[tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = [
-  "PT009",   # Unittest-style assertions are used with stdlib unittest
-  "SLF001",  # Unit tests inspect internal controller state/hooks
-]
