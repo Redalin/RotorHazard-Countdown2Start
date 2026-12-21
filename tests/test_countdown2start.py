@@ -1,5 +1,7 @@
 """Unit tests for the RotorHazard Countdown2Start plugin."""
 
+# ruff: noqa: PT009, SLF001
+
 from __future__ import annotations
 
 import json
